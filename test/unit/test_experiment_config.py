@@ -438,6 +438,7 @@ def test_vqc_loss_propagates_sampler_failures(monkeypatch):
         n_qubits=2,
         n_features=2,
         backend_sampler=FailingSampler(),
+        sampler_is_remote=False,
         batch_size_local=2,
         feature_map_reps=1,
         ansatz_reps=1,

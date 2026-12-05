@@ -69,12 +69,16 @@ def test_ligo_dataset_splits_before_train_only_pca(monkeypatch):
 def test_strict_physics_rejects_pycbc_failure_without_fallback(monkeypatch):
     adapter_type = _load_ligo_adapter(monkeypatch)
     adapter_module = sys.modules["src.infrastructure.ligo_pca_adapter"]
-    import pycbc.waveform as pycbc_waveform
+    pycbc_package = ModuleType("pycbc")
+    pycbc_package.__path__ = []
+    pycbc_waveform = ModuleType("pycbc.waveform")
 
     def fail_generation(**kwargs):
         raise ValueError("invalid approximant")
 
-    monkeypatch.setattr(pycbc_waveform, "get_td_waveform", fail_generation)
+    pycbc_waveform.get_td_waveform = fail_generation
+    monkeypatch.setitem(sys.modules, "pycbc", pycbc_package)
+    monkeypatch.setitem(sys.modules, "pycbc.waveform", pycbc_waveform)
     monkeypatch.setattr(
         adapter_module,
         "_fallback_chirp",

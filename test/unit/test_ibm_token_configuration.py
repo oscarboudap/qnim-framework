@@ -58,6 +58,85 @@ def test_shared_resolver_reads_local_env_file(monkeypatch, tmp_path):
     assert ibm_credentials.get_ibm_quantum_token() == "local-test-token"
 
 
+def test_explicit_token_skips_dotenv_and_trainer_does_not_authenticate(
+    monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    from src import ibm_credentials
+    from src.infrastructure.qiskit_vqc_trainer import QiskitVQCTrainer
+
+    monkeypatch.setitem(
+        sys.modules,
+        "dotenv",
+        SimpleNamespace(
+            load_dotenv=lambda *args, **kwargs: pytest.fail(
+                "explicit credentials must not read .env"
+            )
+        ),
+    )
+    runtime = ModuleType("qiskit_ibm_runtime")
+    runtime.QiskitRuntimeService = lambda *args, **kwargs: pytest.fail(
+        "constructing a trainer must not authenticate"
+    )
+    monkeypatch.setitem(sys.modules, "qiskit_ibm_runtime", runtime)
+
+    assert ibm_credentials.get_ibm_quantum_token(" test-token ") == "test-token"
+    trainer = QiskitVQCTrainer(mode="ibm", token="explicit-test-token")
+    assert trainer.token == "explicit-test-token"
+    assert "explicit-test-token" not in caplog.text
+
+
+def test_credential_provider_skips_dotenv_and_trainer_does_not_authenticate(
+    monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    from src import ibm_credentials
+    from src.infrastructure.qiskit_vqc_trainer import QiskitVQCTrainer
+
+    calls = []
+    provider = lambda: calls.append("called") or "provider-test-token"
+    monkeypatch.setitem(
+        sys.modules,
+        "dotenv",
+        SimpleNamespace(
+            load_dotenv=lambda *args, **kwargs: pytest.fail(
+                "credential providers must not read .env"
+            )
+        ),
+    )
+
+    assert ibm_credentials.get_ibm_quantum_token(
+        credential_provider=provider
+    ) == "provider-test-token"
+    trainer = QiskitVQCTrainer(
+        mode="ibm",
+        credential_provider=provider,
+    )
+
+    assert calls == ["called", "called"]
+    assert trainer.token == "provider-test-token"
+    assert "provider-test-token" not in caplog.text
+
+
+def test_missing_token_is_empty_without_logging_a_secret(monkeypatch, tmp_path, caplog):
+    from types import SimpleNamespace
+
+    from src import ibm_credentials
+
+    monkeypatch.setattr(ibm_credentials, "_ENV_PATH", tmp_path / "missing.env")
+    monkeypatch.delenv("IBM_QUANTUM_TOKEN", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "dotenv",
+        SimpleNamespace(load_dotenv=lambda *args, **kwargs: None),
+    )
+
+    assert ibm_credentials.get_ibm_quantum_token() == ""
+    assert "IBM_QUANTUM_TOKEN=" not in caplog.text
+
+
 def test_legacy_collector_refuses_to_report_unmeasured_hardware_results(monkeypatch):
     module = _load_collector(monkeypatch)
     collector = object.__new__(module.IBMQuantumResultsCollector)

@@ -1,6 +1,7 @@
 .env
 venv/
 .venv312
+.venv-qnim-ibm-pilot/
 .venv-linux
 __pycache__/
 __pycache__/

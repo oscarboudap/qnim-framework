@@ -45,7 +45,7 @@ REFERENCIAS:
 
 from __future__ import annotations
 import numpy as np
-from typing import Optional
+from typing import Any, MutableMapping, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +88,8 @@ def _inject_standard_siren(htilde: np.ndarray, freqs: np.ndarray,
 
 def _inject_qnm_subdominant(htilde: np.ndarray, freqs: np.ndarray,
                              mode: str = "21",
-                             rng: Optional[np.random.Generator] = None) -> np.ndarray:
+                             rng: Optional[np.random.Generator] = None,
+                             parameters_out: Optional[MutableMapping[str, Any]] = None) -> np.ndarray:
     """
     Clases 2/3 — QNM subdominante (2,1) o (3,3).
     Añade un tono de ringdown subdominante como perturbación de amplitud
@@ -100,6 +101,9 @@ def _inject_qnm_subdominant(htilde: np.ndarray, freqs: np.ndarray,
 
     # Amplitud relativa del modo subdominante respecto al dominante (2,2)
     amp_ratio = {"21": rng.uniform(0.05, 0.25), "33": rng.uniform(0.10, 0.35)}.get(mode, 0.1)
+    if parameters_out is not None:
+        parameters_out["mode"] = mode
+        parameters_out["amplitude_ratio"] = float(amp_ratio)
 
     # Frecuencia de peak (aprox): tomamos el índice de máxima amplitud
     peak_idx = np.argmax(np.abs(htilde))
@@ -115,6 +119,8 @@ def _inject_qnm_subdominant(htilde: np.ndarray, freqs: np.ndarray,
         envelope = amp_ratio * np.exp(-tau_factor * df / (f_peak + 1.0))
         htilde = htilde.copy()
         phase_offset = rng.uniform(0, 2 * np.pi)
+        if parameters_out is not None:
+            parameters_out["phase_offset_rad"] = float(phase_offset)
         htilde[mask] += envelope * np.abs(htilde[mask]) * np.exp(1j * phase_offset)
     return htilde
 

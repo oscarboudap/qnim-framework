@@ -25,6 +25,10 @@ USO:
 """
 
 from __future__ import annotations
+import hashlib
+import importlib.metadata
+import json
+import platform
 import warnings
 import numpy as np
 from dataclasses import dataclass, field
@@ -32,6 +36,38 @@ from typing import List, Optional, Tuple
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import f_classif
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
+from src.infrastructure.event_provenance import (
+    derive_generation_seed,
+    stable_event_id,
+    stable_record_id,
+)
+
+
+PROVENANCE_GENERATOR_VERSION = "ligo-pca-source-events-v3"
+
+
+def _array_sha256(array: np.ndarray) -> str:
+    contiguous = np.ascontiguousarray(array)
+    digest = hashlib.sha256()
+    digest.update(str(contiguous.dtype).encode("ascii"))
+    digest.update(np.asarray(contiguous.shape, dtype=np.int64).tobytes())
+    digest.update(contiguous.tobytes())
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class LIGOEventSource:
+    event_id: str
+    source_key: str
+    root_seed: int
+    generation_seed: int
+    source_parameters: dict
+    generator_configuration: dict
+    source_template_id: str
+    domain_id: str
+    generator_config_sha256: str
+    source_signal_sha256: str
+    waveform: np.ndarray
 
 
 # ---------------------------------------------------------------------------
@@ -234,11 +270,183 @@ class LIGOPCAAdapter:
         self.n_classes = min(max_classes, n_cls) if max_classes else n_cls
         self.theory_names = self.THEORY_CLASSES[:self.n_classes]
 
+    def provenance_configuration(self) -> dict:
+        """Return settings that affect base waveform and whitening provenance."""
+        try:
+            pycbc_version = importlib.metadata.version("PyCBC")
+        except importlib.metadata.PackageNotFoundError:
+            pycbc_version = None
+        return {
+            "generator_version": PROVENANCE_GENERATOR_VERSION,
+            "python_version": platform.python_version(),
+            "numpy_version": np.__version__,
+            "pycbc_version": pycbc_version,
+            "approximant": self.approximant,
+            "duration": self.duration,
+            "sample_rate": self.sample_rate,
+            "f_lower": self.f_lower,
+            "m_range": list(self.m_range),
+            "d_range": list(self.d_range),
+            "f_low_white": self.f_low_white,
+            "f_high_white": self.f_high_white,
+            "psd": "analytic-aLIGO-O3-v1",
+            "strict_physics": self.strict_physics,
+        }
+
+    def create_source_event(
+        self,
+        source_key: str,
+        root_seed: int,
+        source_template_id: Optional[str] = None,
+        domain_id: Optional[str] = None,
+    ) -> LIGOEventSource:
+        """Create one reproducible source waveform shared by its class variants."""
+        if not isinstance(source_key, str) or not source_key.strip():
+            raise ValueError("source_key must identify a source event")
+        if isinstance(root_seed, bool) or not isinstance(root_seed, int) or root_seed < 0:
+            raise ValueError("root_seed must be a non-negative integer")
+        if not self.strict_physics:
+            raise ValueError("Provenance generation requires strict_physics=True")
+        configuration = self.provenance_configuration()
+        configuration_sha256 = hashlib.sha256(
+            json.dumps(
+                configuration, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        ).hexdigest()
+        namespace = f"{PROVENANCE_GENERATOR_VERSION}:{configuration_sha256}:{root_seed}"
+        event_id = stable_event_id(namespace, source_key.strip())
+        source_seed = derive_generation_seed(root_seed, event_id, "source-base")
+        rng = np.random.default_rng(source_seed)
+        m1 = float(rng.uniform(*self.m_range))
+        m2 = float(rng.uniform(self.m_range[0], m1))
+        distance = float(rng.uniform(*self.d_range))
+        waveform, _ = _generate_base_waveform(
+            m1,
+            m2,
+            distance,
+            self.duration,
+            self.sample_rate,
+            self.f_lower,
+            self.approximant,
+            self.strict_physics,
+        )
+        waveform = np.asarray(waveform)
+        expected_length = int(self.duration * self.sample_rate)
+        if waveform.ndim != 1 or waveform.size != expected_length:
+            raise ValueError(
+                f"Unexpected source waveform shape {waveform.shape}; "
+                f"expected ({expected_length},)"
+            )
+        source_parameters = {
+            "mass1_solar": m1,
+            "mass2_solar": m2,
+            "distance_mpc": distance,
+        }
+        return LIGOEventSource(
+            event_id=event_id,
+            source_key=source_key.strip(),
+            root_seed=root_seed,
+            generation_seed=source_seed,
+            source_parameters=source_parameters,
+            generator_configuration=configuration,
+            source_template_id=source_template_id or f"pycbc:{self.approximant}",
+            domain_id=domain_id or (
+                f"synthetic:pycbc:{self.approximant}:analytic-aligo-o3-psd-v1"
+            ),
+            generator_config_sha256=configuration_sha256,
+            source_signal_sha256=_array_sha256(waveform),
+            waveform=waveform,
+        )
+
+    def generate_event_variant(
+        self,
+        source: LIGOEventSource,
+        theory_class: int,
+        realization_id: str = "base",
+    ) -> Tuple[np.ndarray, dict]:
+        """Apply one theory injection to a shared source and return its provenance."""
+        if (
+            isinstance(theory_class, bool)
+            or not isinstance(theory_class, int)
+            or not 0 <= theory_class < self.n_classes
+        ):
+            raise ValueError(f"theory_class must be in [0, {self.n_classes - 1}]")
+        if not isinstance(realization_id, str) or not realization_id.strip():
+            raise ValueError("realization_id must be non-empty")
+        expected_configuration = hashlib.sha256(
+            json.dumps(
+                self.provenance_configuration(),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if source.generator_config_sha256 != expected_configuration:
+            raise ValueError("Source event was created with a different adapter configuration")
+        record_id = stable_record_id(
+            source.event_id, theory_class, realization_id.strip()
+        )
+        generation_seed = derive_generation_seed(
+            source.root_seed, source.event_id, record_id
+        )
+        rng = np.random.default_rng(generation_seed)
+        waveform, injection_parameters = self._apply_theory_injection(
+            source.waveform, source.source_parameters, theory_class, rng
+        )
+        record = {
+            "record_id": record_id,
+            "event_id": source.event_id,
+            "source_key": source.source_key,
+            "class_id": int(theory_class),
+            "generation_seed": generation_seed,
+            "source_generation_seed": source.generation_seed,
+            "root_seed": source.root_seed,
+            "realization_id": realization_id.strip(),
+            "source_template_id": source.source_template_id,
+            "source_parameters": dict(source.source_parameters),
+            "generator_configuration": dict(source.generator_configuration),
+            "injection_parameters": injection_parameters,
+            "generator_version": PROVENANCE_GENERATOR_VERSION,
+            "domain_id": source.domain_id,
+            "group_id": source.event_id,
+            "generator_config_sha256": source.generator_config_sha256,
+            "source_signal_sha256": source.source_signal_sha256,
+            "signal_sha256": _array_sha256(waveform),
+        }
+        return waveform, record
+
     def _generate_one(self, theory_class: int,
                        rng: np.random.Generator) -> np.ndarray:
         """
         Genera un evento y devuelve el strain blanqueado (antes del PCA).
         """
+        m1 = float(rng.uniform(*self.m_range))
+        m2 = float(rng.uniform(self.m_range[0], m1))
+        distance = float(rng.uniform(*self.d_range))
+        source, _ = _generate_base_waveform(
+            m1, m2, distance, self.duration, self.sample_rate,
+            self.f_lower, self.approximant, self.strict_physics,
+        )
+        waveform, _ = self._apply_theory_injection(
+            source,
+            {
+                "mass1_solar": m1,
+                "mass2_solar": m2,
+                "distance_mpc": distance,
+            },
+            theory_class,
+            rng,
+        )
+        return waveform
+
+    def _apply_theory_injection(
+        self,
+        strain: np.ndarray,
+        source_parameters: dict,
+        theory_class: int,
+        rng: np.random.Generator,
+    ) -> Tuple[np.ndarray, dict]:
+        """Apply the existing class injector and record its actual parameters."""
         from src.infrastructure.stochastic_signal_generator import (
             _inject_standard_siren, _inject_qnm_subdominant,
             _inject_pn_deformation, _inject_scalar_tensor,
@@ -246,34 +454,49 @@ class LIGOPCAAdapter:
             _inject_liv, _inject_gup,
         )
 
-        m1 = float(rng.uniform(*self.m_range))
-        m2 = float(rng.uniform(self.m_range[0], m1))
-        d  = float(rng.uniform(*self.d_range))
+        m1 = source_parameters["mass1_solar"]
+        m2 = source_parameters["mass2_solar"]
+        d = source_parameters["distance_mpc"]
         M  = m1 + m2
         dt = 1.0 / self.sample_rate
-
-        strain, _ = _generate_base_waveform(
-            m1, m2, d, self.duration, self.sample_rate,
-            self.f_lower, self.approximant, self.strict_physics,
-        )
 
         # Aplicar inyector beyond-GR en dominio frecuencial
         htilde = np.fft.rfft(strain)
         freqs  = np.fft.rfftfreq(len(strain), d=dt)
+        injection_parameters = {}
 
         if theory_class == 0:
             pass
         elif theory_class == 1:
-            htilde = _inject_standard_siren(htilde, freqs,
-                                             H0_true=float(rng.uniform(60, 80)))
+            h0 = float(rng.uniform(60, 80))
+            injection_parameters["H0_true_km_s_mpc"] = h0
+            htilde = _inject_standard_siren(htilde, freqs, H0_true=h0)
         elif theory_class == 2:
-            htilde = _inject_qnm_subdominant(htilde, freqs, mode="21", rng=rng)
+            qnm_parameters = {}
+            htilde = _inject_qnm_subdominant(
+                htilde, freqs, mode="21", rng=rng,
+                parameters_out=qnm_parameters,
+            )
+            injection_parameters.update(qnm_parameters)
         elif theory_class == 3:
-            htilde = _inject_qnm_subdominant(htilde, freqs, mode="33", rng=rng)
+            qnm_parameters = {}
+            htilde = _inject_qnm_subdominant(
+                htilde, freqs, mode="33", rng=rng,
+                parameters_out=qnm_parameters,
+            )
+            injection_parameters.update(qnm_parameters)
         elif theory_class == 4:
-            htilde = _inject_pn_deformation(htilde, freqs, M,
-                                             delta_phi_hat=float(rng.uniform(0.001, 0.01)))
+            delta_phi_hat = float(rng.uniform(0.001, 0.01))
+            injection_parameters["delta_phi_hat"] = delta_phi_hat
+            htilde = _inject_pn_deformation(
+                htilde, freqs, M, delta_phi_hat=delta_phi_hat
+            )
         elif theory_class == 5:
+            injection_parameters.update({
+                "n_extra_dims": 1,
+                "distance_mpc": d,
+                "sample_rate_hz": self.sample_rate,
+            })
             from src.domain.astrophysics.sstg.injectors.layer5_beyond_gr_complete import (
                 Layer5BeyondGRInjector,
             )
@@ -284,21 +507,40 @@ class LIGOPCAAdapter:
             )
             htilde = np.fft.rfft(h_plus)
         elif theory_class == 6:
-            htilde = _inject_scalar_tensor(htilde, freqs, M,
-                                            omega_BD_eff=float(rng.uniform(40000, 80000)))
+            omega_bd = float(rng.uniform(40000, 80000))
+            injection_parameters["omega_BD_eff"] = omega_bd
+            htilde = _inject_scalar_tensor(
+                htilde, freqs, M, omega_BD_eff=omega_bd
+            )
         elif theory_class == 7:
-            htilde = _inject_graviton_mass(htilde, freqs, d,
-                                            mg_eV=1.27e-23)
+            injection_parameters["mg_eV"] = 1.27e-23
+            htilde = _inject_graviton_mass(
+                htilde, freqs, d, mg_eV=1.27e-23
+            )
         elif theory_class == 8:
-            htilde = _inject_chern_simons(htilde, freqs, d,
-                                           kappa_gpc=float(rng.uniform(0.5, 1.2)))
+            kappa_gpc = float(rng.uniform(0.5, 1.2))
+            injection_parameters["kappa_gpc"] = kappa_gpc
+            htilde = _inject_chern_simons(
+                htilde, freqs, d, kappa_gpc=kappa_gpc
+            )
         elif theory_class == 9:
-            htilde = _inject_liv(htilde, freqs, d, alpha=2.0,
-                                  phase_ref_rad=float(rng.uniform(0.03, 0.10)))
+            phase_ref_rad = float(rng.uniform(0.03, 0.10))
+            injection_parameters.update({"alpha": 2.0, "phase_ref_rad": phase_ref_rad})
+            htilde = _inject_liv(
+                htilde, freqs, d, alpha=2.0, phase_ref_rad=phase_ref_rad
+            )
         elif theory_class == 10:
-            htilde = _inject_liv(htilde, freqs, d, alpha=4.0,
-                                  phase_ref_rad=float(rng.uniform(0.03, 0.10)))
+            phase_ref_rad = float(rng.uniform(0.03, 0.10))
+            injection_parameters.update({"alpha": 4.0, "phase_ref_rad": phase_ref_rad})
+            htilde = _inject_liv(
+                htilde, freqs, d, alpha=4.0, phase_ref_rad=phase_ref_rad
+            )
         elif theory_class == 11:
+            injection_parameters.update({
+                "area_quantum": 0.1,
+                "sample_rate_hz": self.sample_rate,
+                "mass_solar": M,
+            })
             from src.domain.astrophysics.sstg.injectors.layer6_horizon_topology_complete import (
                 Layer6HorizonTopologyInjector,
             )
@@ -309,8 +551,11 @@ class LIGOPCAAdapter:
             )
             htilde = np.fft.rfft(h_plus)
         elif theory_class == 12:
-            htilde = _inject_gup(htilde, freqs,
-                                   beta_gup=float(rng.uniform(0.03, 0.10)))
+            beta_gup = float(rng.uniform(0.03, 0.10))
+            injection_parameters["beta_gup"] = beta_gup
+            htilde = _inject_gup(htilde, freqs, beta_gup=beta_gup)
+        else:
+            raise ValueError(f"Unsupported theory class: {theory_class}")
 
         strain_mod = np.fft.irfft(htilde, n=len(strain))
 
@@ -320,7 +565,7 @@ class LIGOPCAAdapter:
             f_low=self.f_low_white,
             f_high=self.f_high_white,
         )
-        return strain_white
+        return strain_white, injection_parameters
 
     def generate_balanced_dataset(self,
                                    n_per_class: int = 80,

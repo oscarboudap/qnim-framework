@@ -70,6 +70,29 @@ class HardwareSPSAOptimizer:
     def __init__(self, config: Optional[HardwareSPSAConfig] = None):
         self.config = config or HardwareSPSAConfig()
 
+    def propose_update(
+        self,
+        parameters: np.ndarray,
+        delta: np.ndarray,
+        loss_plus: float,
+        loss_minus: float,
+        step: int,
+    ) -> np.ndarray:
+        parameters = np.asarray(parameters, dtype=float)
+        delta = np.asarray(delta, dtype=float)
+        if parameters.ndim != 1 or delta.shape != parameters.shape:
+            raise ValueError("parameters y delta deben ser vectores 1D alineados")
+        if not np.isfinite(parameters).all() or not np.isfinite(delta).all():
+            raise ValueError("parameters y delta deben ser finitos")
+        if not np.isfinite(loss_plus) or not np.isfinite(loss_minus):
+            raise ValueError("Las pérdidas SPSA deben ser finitas")
+        if step < 1:
+            raise ValueError("step debe comenzar en 1")
+        c_k = self.config.perturbation / (step**self.config.gamma)
+        a_k = self.config.learning_rate / (step**self.config.alpha)
+        gradient = ((loss_plus - loss_minus) / (2.0 * c_k)) * delta
+        return parameters - a_k * gradient
+
     @staticmethod
     def _validate_evaluation(result: HardwareEvaluation) -> HardwareEvaluation:
         if not isinstance(result, HardwareEvaluation):
@@ -148,12 +171,12 @@ class HardwareSPSAOptimizer:
             indices = rng.choice(n_samples, size=batch_size, replace=False)
             delta = rng.choice(np.array([-1.0, 1.0]), size=parameters.size)
             c_k = self.config.perturbation / ((step + 1) ** self.config.gamma)
-            a_k = self.config.learning_rate / ((step + 1) ** self.config.alpha)
 
             loss_plus = evaluate(evaluator, parameters + c_k * delta, indices, shots).loss
             loss_minus = evaluate(evaluator, parameters - c_k * delta, indices, shots).loss
-            gradient = ((loss_plus - loss_minus) / (2.0 * c_k)) * delta
-            proposed = parameters - a_k * gradient
+            proposed = self.propose_update(
+                parameters, delta, loss_plus, loss_minus, step + 1
+            )
 
             reference = None
             should_reference = (

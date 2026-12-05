@@ -241,6 +241,8 @@ class IBMQuantumResultsCollector:
         n_qubits: int = 12,
         shots: int = 512,
         max_iter: int = 100,
+        legacy_qpu_authorized: bool = False,
+        authorized_by: str = "",
     ):
         self.token = get_ibm_quantum_token(token)
         if use_real_hardware and not self.token:
@@ -252,6 +254,10 @@ class IBMQuantumResultsCollector:
             )
         self.backend_name = backend_name
         self.use_real_hardware = use_real_hardware
+        self.legacy_qpu_authorized = legacy_qpu_authorized is True
+        self.legacy_authorized_by = (
+            authorized_by.strip() if isinstance(authorized_by, str) else ""
+        )
         self.n_qubits = n_qubits
         self.shots = shots
         self.max_iter = max_iter
@@ -272,6 +278,13 @@ class IBMQuantumResultsCollector:
     def _get_sampler(self):
         """Retorna el Sampler correcto (Aer o IBM real)."""
         if self.use_real_hardware:
+            if (
+                self.legacy_qpu_authorized is not True
+                or not self.legacy_authorized_by
+            ):
+                raise PermissionError(
+                    "Legacy QPU submission requires a separate explicit authorization."
+                )
             service = self._connect_ibm()
             backend = service.backend(self.backend_name)
             options = SamplerOptions()

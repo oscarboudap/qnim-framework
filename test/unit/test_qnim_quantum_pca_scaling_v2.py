@@ -506,7 +506,11 @@ class _FakeSampler:
                 num_bits=self.num_bits,
                 num_shots=shots if self.num_shots is None else self.num_shots,
             )
-            results.append(SimpleNamespace(data=SimpleNamespace(meas=meas)))
+            results.append(
+                SimpleNamespace(
+                    data=SimpleNamespace(keys=lambda: ("meas",), meas=meas)
+                )
+            )
         return _FakeJob(results)
 
 
@@ -525,6 +529,7 @@ def _fake_q16_loss(sampler):
         n_features=16,
         shots=512,
         backend_sampler=sampler,
+        sampler_is_remote=False,
         batch_size_local=4,
         feature_map_reps=2,
         ansatz_reps=2,
@@ -608,8 +613,8 @@ def test_fake_sampler_contract_roles_features_and_pub_association():
     [
         (15, 512, False, "has 15 bits"),
         (16, 511, False, "has 511 shots"),
-        (16, 512, True, "invalid counts"),
-        (None, 512, False, "has a 15-bit count"),
+        (16, 512, True, "invalid 16-bit count"),
+        (16, 512, False, "has a 15-bit count"),
     ],
 )
 def test_fake_sampler_rejects_malformed_measurement_results(

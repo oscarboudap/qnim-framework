@@ -122,6 +122,9 @@ from src.infrastructure.qnspsa_eml_feynman import (
     make_synthetic_loss_fn,
 )
 
+VALIDATION_BOOTSTRAP_REPLICATES = 10_000
+VALIDATION_BOOTSTRAP_SEED = 314_159
+
 logger = logging.getLogger("qnim.infrastructure.qiskit_vqc_trainer")
 
 
@@ -372,7 +375,10 @@ def _qubit_marginal_probs(counts: dict, n_qubits: int) -> np.ndarray:
 
 
 def _validation_metrics(
-    y_true: np.ndarray, y_pred: np.ndarray, n_classes: int
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    n_classes: int,
+    class_probabilities: Optional[np.ndarray] = None,
 ) -> dict[str, object]:
     truth = np.asarray(y_true, dtype=int)
     prediction = np.asarray(y_pred, dtype=int)
@@ -385,6 +391,20 @@ def _validation_metrics(
         or np.any(prediction >= n_classes)
     ):
         raise ValueError("Validation labels or predictions are outside the class range")
+    if class_probabilities is not None:
+        probabilities = np.asarray(class_probabilities, dtype=np.float64)
+        if (
+            probabilities.shape != (truth.size, n_classes)
+            or not np.isfinite(probabilities).all()
+            or np.any(probabilities < 0)
+            or not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-8)
+            or not np.array_equal(np.argmax(probabilities, axis=1), prediction)
+        ):
+            raise ValueError(
+                "Validation probabilities must be finite, normalized, and aligned with predictions"
+            )
+    else:
+        probabilities = None
     matrix = np.zeros((n_classes, n_classes), dtype=int)
     np.add.at(matrix, (truth, prediction), 1)
     row_totals = matrix.sum(axis=1)
@@ -395,11 +415,116 @@ def _validation_metrics(
         out=np.zeros(n_classes, dtype=float),
         where=supported,
     )
-    return {
-        "accuracy": float(np.trace(matrix) / truth.size),
+    accuracy = float(np.trace(matrix) / truth.size)
+    metrics: dict[str, object] = {
+        "accuracy": accuracy,
         "balanced_accuracy": float(recalls[supported].mean()),
         "confusion_matrix": matrix.tolist(),
+        "precision_per_class": np.divide(
+            np.diag(matrix),
+            matrix.sum(axis=0),
+            out=np.zeros(n_classes, dtype=float),
+            where=matrix.sum(axis=0) > 0,
+        ).tolist(),
+        "recall_per_class": recalls.tolist(),
     }
+    if probabilities is None:
+        return metrics
+
+    clipped_probabilities = np.clip(probabilities, 1e-12, 1.0)
+    clipped_probabilities /= clipped_probabilities.sum(axis=1, keepdims=True)
+    per_example_cross_entropy = -np.log(
+        clipped_probabilities[np.arange(truth.size), truth]
+    )
+    metrics["macro_f1"] = float(
+        np.mean(
+            np.divide(
+                2 * np.diag(matrix),
+                matrix.sum(axis=1) + matrix.sum(axis=0),
+                out=np.zeros(n_classes, dtype=float),
+                where=(matrix.sum(axis=1) + matrix.sum(axis=0)) > 0,
+            )
+        )
+    )
+    metrics["cross_entropy"] = float(per_example_cross_entropy.mean())
+
+    z_value = 1.959963984540054
+    denominator = 1 + z_value**2 / truth.size
+    center = (accuracy + z_value**2 / (2 * truth.size)) / denominator
+    half_width = (
+        z_value
+        * np.sqrt(
+            accuracy * (1 - accuracy) / truth.size
+            + z_value**2 / (4 * truth.size**2)
+        )
+        / denominator
+    )
+    metrics["accuracy_wilson_95"] = [
+        float(max(0.0, center - half_width)),
+        float(min(1.0, center + half_width)),
+    ]
+    metrics["accuracy_wilson_method"] = "two-sided 95% Wilson score interval"
+
+    classes = np.unique(truth)
+    rng = np.random.default_rng(VALIDATION_BOOTSTRAP_SEED)
+    n_replicates = VALIDATION_BOOTSTRAP_REPLICATES
+    bootstrap_indices = np.empty((n_replicates, truth.size), dtype=np.int64)
+    bootstrap_confusions = np.zeros(
+        (n_replicates, n_classes, n_classes), dtype=np.int32
+    )
+    output_rows = np.arange(n_replicates)[:, None]
+    column_totals = np.zeros((n_replicates, n_classes), dtype=np.int32)
+    offset = 0
+    for label in classes:
+        class_indices = np.flatnonzero(truth == label)
+        sampled = rng.choice(
+            class_indices, size=(n_replicates, len(class_indices)), replace=True
+        )
+        bootstrap_indices[:, offset : offset + len(class_indices)] = sampled
+        sampled_predictions = prediction[sampled]
+        np.add.at(
+            bootstrap_confusions,
+            (output_rows, int(label), sampled_predictions),
+            1,
+        )
+        np.add.at(column_totals, (output_rows, sampled_predictions), 1)
+        offset += len(class_indices)
+
+    diagonal = np.diagonal(bootstrap_confusions, axis1=1, axis2=2)
+    row_totals = bootstrap_confusions.sum(axis=2)
+    recalls_by_class = np.divide(
+        diagonal,
+        row_totals,
+        out=np.zeros_like(diagonal, dtype=float),
+        where=row_totals > 0,
+    )
+    balanced_accuracy_draws = recalls_by_class[:, classes].mean(axis=1)
+    row_and_column_totals = row_totals + column_totals
+    f1_by_class = np.divide(
+        2 * diagonal,
+        row_and_column_totals,
+        out=np.zeros_like(diagonal, dtype=float),
+        where=row_and_column_totals > 0,
+    )
+    macro_f1_draws = f1_by_class.mean(axis=1)
+    cross_entropy_draws = per_example_cross_entropy[
+        bootstrap_indices
+    ].mean(axis=1)
+    metrics["bootstrap_95"] = {
+        "balanced_accuracy": np.quantile(
+            balanced_accuracy_draws, [0.025, 0.975]
+        ).tolist(),
+        "macro_f1": np.quantile(macro_f1_draws, [0.025, 0.975]).tolist(),
+        "cross_entropy": np.quantile(
+            cross_entropy_draws, [0.025, 0.975]
+        ).tolist(),
+        "method": "stratified percentile bootstrap by true class",
+        "replicates": n_replicates,
+        "seed": VALIDATION_BOOTSTRAP_SEED,
+        "seed_independent_of_validation_selection": True,
+        "approval_status": "pending scientific review",
+    }
+    return metrics
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -410,6 +535,8 @@ def _validation_metrics(
 def _readout_feature_count(n_qubits: int, readout_mode: str) -> int:
     if readout_mode == "marginals":
         return n_qubits
+    if readout_mode == "marginals_first_8":
+        return min(n_qubits, 8)
     if readout_mode == "marginals_zz":
         return n_qubits + n_qubits * (n_qubits - 1) // 2
     if readout_mode == "marginals_zz_neighbors":
@@ -426,6 +553,9 @@ def _qubit_readout_features(
     marginals = _qubit_marginal_probs(counts, n_qubits)
     if readout_mode == "marginals":
         return marginals
+    if readout_mode == "marginals_first_8":
+        _readout_feature_count(n_qubits, readout_mode)
+        return marginals[:8]
     if readout_mode not in {"marginals_zz", "marginals_zz_neighbors"}:
         _readout_feature_count(n_qubits, readout_mode)
 
@@ -876,8 +1006,8 @@ def _fold_circuit_global(circuit, scale_factor: int):
     Pliegue global de puertas (gate folding) para escalar el ruido sin
     cambiar la unitaria ideal: U_scaled = U · (U^-1 · U)^((scale-1)/2).
 
-    IMPORTANTE: `circuit` NO debe contener medidas (measure_all() se
-    añade DESPUÉS del folding, ya que las medidas no son invertibles).
+    IMPORTANTE: `circuit` NO debe contener medidas; se añaden DESPUÉS
+    del folding, ya que las medidas no son invertibles.
     """
     if scale_factor <= 1:
         return circuit.copy()
@@ -891,6 +1021,149 @@ def _fold_circuit_global(circuit, scale_factor: int):
         folded.compose(inverse, inplace=True)
         folded.compose(circuit, inplace=True)
     return folded
+
+
+def _append_logical_measurements(transpiled_circuit, logical_qubits: int):
+    """Measure each logical qubit into the same-index bit of ``meas``."""
+    from qiskit import ClassicalRegister
+
+    if (
+        not isinstance(logical_qubits, int)
+        or isinstance(logical_qubits, bool)
+        or logical_qubits < 1
+    ):
+        raise ValueError("logical_qubits must be a positive integer")
+    if transpiled_circuit.num_clbits != 0 or transpiled_circuit.cregs:
+        raise ValueError("Circuit already contains classical bits or registers")
+    if any(item.operation.name == "measure" for item in transpiled_circuit.data):
+        raise ValueError("Circuit already contains measurements")
+
+    layout = transpiled_circuit.layout
+    final_index_layout = getattr(layout, "final_index_layout", None)
+    if layout is None and transpiled_circuit.num_qubits == logical_qubits:
+        logical_to_physical = list(range(logical_qubits))
+        final_index_layout = None
+    elif not callable(final_index_layout):
+        raise ValueError("Circuit has no valid final transpiler layout")
+    else:
+        try:
+            logical_to_physical = final_index_layout(filter_ancillas=True)
+        except TypeError as exc:
+            raise ValueError(
+                "Circuit layout does not support final_index_layout(filter_ancillas=True)"
+            ) from exc
+
+    if logical_to_physical is None:
+        raise ValueError("Final layout did not return logical qubit positions")
+    try:
+        logical_to_physical = list(logical_to_physical)
+    except TypeError as exc:
+        raise ValueError(
+            "Final layout did not return a sequence of qubit positions"
+        ) from exc
+    if len(logical_to_physical) != logical_qubits:
+        raise ValueError(
+            f"Final layout has {len(logical_to_physical)} logical positions; "
+            f"expected {logical_qubits}"
+        )
+    if any(
+        not isinstance(position, (int, np.integer))
+        or isinstance(position, (bool, np.bool_))
+        for position in logical_to_physical
+    ):
+        raise ValueError("Final layout contains a non-integer qubit position")
+    logical_to_physical = [int(position) for position in logical_to_physical]
+    if len(set(logical_to_physical)) != logical_qubits:
+        raise ValueError("Final layout contains duplicate physical qubit positions")
+    if any(
+        position < 0 or position >= transpiled_circuit.num_qubits
+        for position in logical_to_physical
+    ):
+        raise ValueError("Final layout contains a physical qubit outside the circuit")
+
+    measured = transpiled_circuit.copy()
+    meas = ClassicalRegister(logical_qubits, "meas")
+    measured.add_register(meas)
+    for logical_index, physical_index in enumerate(logical_to_physical):
+        measured.measure(measured.qubits[physical_index], meas[logical_index])
+    return measured
+
+
+def _make_runtime_pubs(
+    transpiled_circuit,
+    x_params,
+    ansatz_params,
+    X_batch: np.ndarray,
+    theta: np.ndarray,
+    logical_qubits: int,
+    scale_factor: int = 1,
+) -> list[tuple[object, list]]:
+    pubs = []
+    for xi in X_batch:
+        bound = _bind_sample(
+            transpiled_circuit, x_params, ansatz_params, xi, theta
+        )
+        folded = _fold_circuit_global(bound, scale_factor)
+        measured = _append_logical_measurements(folded, logical_qubits)
+        pubs.append((measured, []))
+    return pubs
+
+
+def _extract_runtime_counts(
+    pub_result, expected_shots: int, logical_qubits: int, pub_index: int
+) -> dict[str, int]:
+    data = getattr(pub_result, "data", None)
+    if data is None or not callable(getattr(data, "keys", None)):
+        raise RuntimeError(f"Measurement {pub_index} has no Runtime result data")
+    register_names = tuple(data.keys())
+    if register_names != ("meas",):
+        raise RuntimeError(
+            f"Measurement {pub_index} must contain only the 'meas' register"
+        )
+
+    measurement = getattr(data, "meas", None)
+    if measurement is None:
+        raise RuntimeError(f"Measurement {pub_index} has no 'meas' register")
+    num_bits = getattr(measurement, "num_bits", None)
+    if num_bits != logical_qubits:
+        raise RuntimeError(
+            f"Measurement {pub_index} has {num_bits} bits; expected {logical_qubits}"
+        )
+    num_shots = getattr(measurement, "num_shots", None)
+    if num_shots != expected_shots:
+        raise RuntimeError(
+            f"Measurement {pub_index} has {num_shots} shots; "
+            f"expected {expected_shots}"
+        )
+
+    raw_counts = measurement.get_counts()
+    normalized_counts: dict[str, int] = {}
+    for bitstring, raw_count in raw_counts.items():
+        if isinstance(bitstring, str) and all(bit in "01" for bit in bitstring):
+            if len(bitstring) != logical_qubits:
+                raise RuntimeError(
+                    f"Measurement {pub_index} has a {len(bitstring)}-bit count; "
+                    f"expected {logical_qubits}"
+                )
+        if (
+            not isinstance(bitstring, str)
+            or len(bitstring) != logical_qubits
+            or any(bit not in "01" for bit in bitstring)
+            or not isinstance(raw_count, (int, np.integer))
+            or isinstance(raw_count, (bool, np.bool_))
+            or raw_count <= 0
+        ):
+            raise RuntimeError(
+                f"Measurement {pub_index} contains an invalid "
+                f"{logical_qubits}-bit count"
+            )
+        normalized_counts[bitstring] = int(raw_count)
+    if sum(normalized_counts.values()) != expected_shots:
+        raise RuntimeError(
+            f"Measurement {pub_index} returned "
+            f"{sum(normalized_counts.values())} counts; expected {expected_shots}"
+        )
+    return normalized_counts
 
 
 def _richardson_extrapolate(scale_factors: list[float], values: np.ndarray) -> np.ndarray:
@@ -930,6 +1203,7 @@ def _make_vqc_loss_fn(
     backend_sampler=None,
     ibm_backend=None,
     remote_hardware: bool = False,
+    sampler_is_remote: Optional[bool] = None,
     batch_size_local: int = 64,
     hardware_shots: int = 128,
     hardware_batch_size: int = 4,
@@ -968,9 +1242,42 @@ def _make_vqc_loss_fn(
         ibm_backend: backend objetivo SOLO para transpilación ISA.
         remote_hardware: True si `backend_sampler` envía jobs reales a
             IBM (lotes pequeños, 128 shots); False para sampler local.
+        sampler_is_remote: clasificación explícita de un sampler inyectado.
         readout_hidden_size: neuronas de la capa oculta del MLP de
             lectura (FIX v8).
     """
+    if backend_sampler is not None and sampler_is_remote is None:
+        raise ValueError(
+            "An injected sampler must be explicitly declared local or remote"
+        )
+    if sampler_is_remote:
+        if backend_sampler is None:
+            raise ValueError("Remote execution requires an injected sampler")
+        if not remote_hardware:
+            raise ValueError("Remote samplers require remote_hardware=True")
+        if initial_layout is None:
+            raise ValueError("Remote samplers require an explicit physical layout")
+        if ibm_backend is None and sampler_backend is None:
+            raise ValueError("Remote samplers require an explicit backend target")
+        target = ibm_backend if ibm_backend is not None else sampler_backend
+        layout = list(initial_layout)
+        if (
+            len(layout) != n_qubits
+            or any(
+                not isinstance(index, (int, np.integer))
+                or isinstance(index, (bool, np.bool_))
+                or index < 0
+                for index in layout
+            )
+            or len({int(index) for index in layout}) != n_qubits
+        ):
+            raise ValueError("Remote samplers require a valid physical layout")
+        target_qubits = getattr(target, "num_qubits", None)
+        if target_qubits is not None and any(index >= target_qubits for index in layout):
+            raise ValueError("Remote sampler layout exceeds the backend target")
+    elif remote_hardware:
+        raise ValueError("remote_hardware requires sampler_is_remote=True")
+
     n_classes = int(np.max(y_train)) + 1
 
     if mode == "fallback":
@@ -996,37 +1303,35 @@ def _make_vqc_loss_fn(
             ansatz_reps=ansatz_reps,
             entanglement=entanglement,
         )
-        combined_with_meas = combined.copy()
-        combined_with_meas.measure_all()
 
         if remote_hardware and initial_layout is None:
             raise ValueError("Remote hardware execution requires an explicit physical layout")
-        if ibm_backend is not None and remote_hardware:
-            combined_run = _transpile(
-                combined_with_meas,
-                backend=ibm_backend,
-                initial_layout=list(initial_layout),
-                optimization_level=1,
-            )
+        transpile_target = ibm_backend if ibm_backend is not None else sampler_backend
+        if remote_hardware and transpile_target is None:
+            raise ValueError("Remote hardware execution requires a backend target")
+        logical_measurements_after_transpile = transpile_target is not None
+        combined_with_meas = None
+        if logical_measurements_after_transpile:
+            transpile_options = {
+                "backend": transpile_target,
+                "optimization_level": 1,
+                "seed_transpiler": random_seed,
+            }
+            if remote_hardware:
+                transpile_options["initial_layout"] = list(initial_layout)
+            combined_run = _transpile(combined, **transpile_options)
+            backend_name = getattr(transpile_target, "name", "backend")
             logger.info(
-                f"Feature map + ansatz transpilado para {ibm_backend.name} "
-                f"con layout {list(initial_layout)}"
-            )
-        elif ibm_backend is not None:
-            combined_run = _transpile(
-                combined_with_meas, backend=ibm_backend, optimization_level=1
-            )
-            logger.info(
-                f"Feature map + ansatz transpilado para {ibm_backend.name}: "
-                f"{combined_run.num_parameters} parámetros ISA"
-            )
-        elif sampler_backend is not None:
-            combined_run = _transpile(
-                combined_with_meas,
-                backend=sampler_backend,
-                optimization_level=1,
+                f"Feature map + ansatz transpilado para {backend_name}"
+                + (
+                    f" con layout {list(initial_layout)}"
+                    if remote_hardware
+                    else f": {combined_run.num_parameters} parámetros ISA"
+                )
             )
         else:
+            combined_with_meas = combined.copy()
+            combined_with_meas.measure_all()
             combined_run = combined_with_meas
 
         n_ansatz_params = len(ansatz_params)
@@ -1062,7 +1367,7 @@ def _make_vqc_loss_fn(
                 )
                 sampler = AerSamplerV2.from_backend(noisy_backend)
                 combined_run = _transpile(
-                    combined_with_meas,
+                    combined if logical_measurements_after_transpile else combined_with_meas,
                     backend=noisy_backend,
                     optimization_level=1,
                 )
@@ -1169,48 +1474,20 @@ def _make_vqc_loss_fn(
                 "qpu_seconds": qpu_seconds,
             }
 
-        def _extract_counts(pub_result, expected_shots: int, pub_index: int) -> dict[str, int]:
-            measurement = pub_result.data.meas
-            num_bits = getattr(measurement, "num_bits", n_qubits)
-            if num_bits is not None and int(num_bits) != n_qubits:
-                raise RuntimeError(
-                    f"Measurement {pub_index} has {num_bits} bits; expected {n_qubits}"
+        def _make_pubs(X_batch: np.ndarray, theta: np.ndarray) -> list:
+            if logical_measurements_after_transpile:
+                return _make_runtime_pubs(
+                    combined_run,
+                    x_params,
+                    ansatz_params,
+                    X_batch,
+                    theta,
+                    n_qubits,
                 )
-            num_shots = getattr(measurement, "num_shots", expected_shots)
-            if num_shots is not None and int(num_shots) != expected_shots:
-                raise RuntimeError(
-                    f"Measurement {pub_index} has {num_shots} shots; "
-                    f"expected {expected_shots}"
-                )
-
-            raw_counts = measurement.get_counts()
-            normalized_counts: dict[str, int] = {}
-            for bitstring, raw_count in raw_counts.items():
-                bits = "".join(str(bitstring).split())
-                if (
-                    not bits
-                    or any(bit not in "01" for bit in bits)
-                    or not isinstance(raw_count, (int, np.integer))
-                    or raw_count <= 0
-                ):
-                    raise RuntimeError(
-                        f"Measurement {pub_index} contains invalid counts"
-                    )
-                if len(bits) != n_qubits:
-                    raise RuntimeError(
-                        f"Measurement {pub_index} has a {len(bits)}-bit count; "
-                        f"expected {n_qubits}"
-                    )
-                normalized_counts[bits] = (
-                    normalized_counts.get(bits, 0) + int(raw_count)
-                )
-            if sum(normalized_counts.values()) != expected_shots:
-                raise RuntimeError(
-                    f"Measurement {pub_index} returned "
-                    f"{sum(normalized_counts.values())} counts; "
-                    f"expected {expected_shots}"
-                )
-            return normalized_counts
+            return [
+                (_bind_sample(combined_run, x_params, ansatz_params, xi, theta), [])
+                for xi in X_batch
+            ]
 
         def evaluate_batch(
             theta: np.ndarray,
@@ -1236,10 +1513,7 @@ def _make_vqc_loss_fn(
             execution = {"job_ids": [], "shots": 0, "pubs": 0, "qpu_seconds": None}
 
             try:
-                pubs = [
-                    (_bind_sample(combined_run, x_params, ansatz_params, xi, theta), [])
-                    for xi in X_batch
-                ]
+                pubs = _make_pubs(X_batch, theta)
                 _execution_telemetry["n_sampler_run_calls"] += 1
                 job = sampler.run(pubs, shots=_shots)
                 _execution_telemetry["n_sampler_jobs_submitted"] += 1
@@ -1261,7 +1535,9 @@ def _make_vqc_loss_fn(
                 total_loss = 0.0
                 for i, yi in enumerate(y_batch):
                     try:
-                        counts = _extract_counts(batch_result[i], _shots, i)
+                        counts = _extract_runtime_counts(
+                            batch_result[i], _shots, n_qubits, i
+                        )
                         readout_features = _qubit_readout_features(
                             counts, n_qubits, readout_mode
                         )
@@ -1304,10 +1580,7 @@ def _make_vqc_loss_fn(
                 raise ValueError("measurement input has an unexpected feature shape")
             if not len(X_batch):
                 raise ValueError("measurement input cannot be empty")
-            pubs = [
-                (_bind_sample(combined_run, x_params, ansatz_params, xi, theta), [])
-                for xi in X_batch
-            ]
+            pubs = _make_pubs(X_batch, theta)
             job = None
             execution = {"job_ids": [], "shots": 0, "pubs": 0, "qpu_seconds": None}
             try:
@@ -1323,7 +1596,9 @@ def _make_vqc_loss_fn(
                         "Sampler result count does not match observation circuits"
                     )
                 counts = [
-                    _extract_counts(batch_result[i], shots_override, i)
+                    _extract_runtime_counts(
+                        batch_result[i], shots_override, n_qubits, i
+                    )
                     for i in range(len(batch_result))
                 ]
                 _execution_telemetry["n_circuit_executions"] += len(batch_result)
@@ -1492,15 +1767,7 @@ def _make_vqc_loss_fn(
             X_warm = X_cheb[warm_idx]
             y_warm = y_train[warm_idx]
 
-            pubs = [
-                (
-                    _bind_sample(
-                        combined_run, x_params, ansatz_params, xi, ansatz_weights
-                    ),
-                    [],
-                )
-                for xi in X_warm
-            ]
+            pubs = _make_pubs(X_warm, ansatz_weights)
             _execution_telemetry["n_sampler_run_calls"] += 1
             job = sampler.run(pubs, shots=shots)
             _execution_telemetry["n_sampler_jobs_submitted"] += 1
@@ -1518,7 +1785,9 @@ def _make_vqc_loss_fn(
 
             readout_features_warm = np.zeros((n_warm, readout_feature_count))
             for i in range(n_warm):
-                counts = _extract_counts(batch_result[i], shots, i)
+                counts = _extract_runtime_counts(
+                    batch_result[i], shots, n_qubits, i
+                )
                 readout_features_warm[i] = _qubit_readout_features(
                     counts, n_qubits, readout_mode
                 )
@@ -1570,8 +1839,8 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         'fallback': no requiere Qiskit ni IBM. El ALGORITMO se ejecuta
                     con función de coste sintética.
         'sim':      Qiskit Aer StatevectorSampler (preciso, ~10-40 min).
-        'ibm':      IBM ibm_fez real (requiere token) para la validación
-                    final; el entrenamiento sigue siendo siempre local.
+        'ibm':      IBM Runtime para HardwareSPSA y validación explícita;
+                    train_vqc conserva el preentrenamiento local.
     """
 
     def __init__(
@@ -1599,6 +1868,8 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         readout_refit_every: int = 10,
         readout_hidden_size: int = 16,
         readout_mode: str = "marginals",
+        credential_provider: Optional[Callable[[], str]] = None,
+        ibm_instance: Optional[str] = None,
     ):
         _readout_feature_count(1, readout_mode)
         self.temp_dir = Path(temp_dir or tempfile.gettempdir()) / "qnim_qiskit"
@@ -1606,10 +1877,11 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         self.use_real_hardware = bool(use_real_hardware)
         self.train_on_hardware = bool(train_on_hardware)
         self.backend_name = backend_name
+        self.ibm_instance = (ibm_instance or "").strip() or None
         if mode == "ibm" or self.use_real_hardware or self.train_on_hardware:
             from src.ibm_credentials import get_ibm_quantum_token
 
-            self.token = get_ibm_quantum_token(token)
+            self.token = get_ibm_quantum_token(token, credential_provider)
         else:
             self.token = (token or "").strip()
         self.mode = mode
@@ -1632,6 +1904,46 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         self.readout_mode = readout_mode
         self.last_ibm_validation = None
         self.last_hardware_spsa = None
+
+    def _create_runtime_service(self):
+        from qiskit_ibm_runtime import QiskitRuntimeService
+
+        options = {
+            "channel": "ibm_quantum_platform",
+            "token": self.token,
+        }
+        if self.ibm_instance is not None:
+            options["instance"] = self.ibm_instance
+        return QiskitRuntimeService(**options)
+
+    def initialize_hardware_parameters(
+        self,
+        *,
+        n_qubits: int,
+        n_features: int,
+        n_classes: int,
+        seed: int,
+    ) -> np.ndarray:
+        """Create seeded ansatz/readout parameters without sampling or pretraining."""
+        _, _, ansatz_params = _build_feature_map_and_ansatz(
+            n_qubits,
+            n_features=n_features,
+            feature_map_reps=self.feature_map_reps,
+            ansatz_reps=self.ansatz_reps,
+            entanglement=self.entanglement,
+        )
+        readout_params = _n_readout_params(
+            _readout_feature_count(n_qubits, self.readout_mode),
+            n_classes,
+            self.readout_hidden_size,
+        )
+        rng = np.random.default_rng(seed)
+        return np.concatenate(
+            [
+                rng.normal(0.0, 0.01, len(ansatz_params)),
+                rng.normal(0.0, 0.1, readout_params),
+            ]
+        )
 
     def fine_tune_on_hardware(
         self,
@@ -1670,7 +1982,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
 
         batch_size = min(batch_size or self.hardware_batch_size, len(X_train))
         shots = shots or self.hardware_shots
-        from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
+        from qiskit_ibm_runtime import SamplerV2
 
         from src.infrastructure.hardware_spsa_optimizer import (
             HardwareEvaluation,
@@ -1691,9 +2003,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         )
 
         try:
-            service = QiskitRuntimeService(
-                channel="ibm_quantum_platform", token=self.token
-            )
+            service = self._create_runtime_service()
             backend = service.backend(self.backend_name)
             if backend.num_qubits < n_qubits:
                 raise ValueError(
@@ -1734,6 +2044,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 backend_sampler=sampler,
                 ibm_backend=backend,
                 remote_hardware=True,
+                sampler_is_remote=True,
                 batch_size_local=batch_size,
                 hardware_shots=shots,
                 hardware_batch_size=batch_size,
@@ -1742,6 +2053,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 entanglement=self.entanglement,
                 reference_shots=self.reference_shots,
                 readout_hidden_size=self.readout_hidden_size,
+                random_seed=seed,
                 readout_mode=self.readout_mode,
                 initial_layout=connected_layout,
             )
@@ -1865,6 +2177,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         input_preprocessing: str = "chebyshev",
         sampler_backend_override=None,
         post_refit_callback: Optional[Callable] = None,
+        sampler_is_remote: Optional[bool] = None,
     ) -> Dict[str, object]:
         """
         Entrena el VQC con QNSPSA-EML-Feynman.
@@ -1879,6 +2192,8 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
 
         `initialization_seed` controla solo la inicialización de parámetros;
         el muestreo y el optimizador continúan usando `self.random_seed`.
+        An injected `sampler_override` must be explicitly classified as
+        local; remote sampling belongs to `fine_tune_on_hardware`.
         """
         try:
             t0 = time.time()
@@ -1886,6 +2201,14 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 raise RuntimeError("IBM_QUANTUM_TOKEN no está configurado")
             if self.train_on_hardware and self.mode != "ibm":
                 raise RuntimeError("El entrenamiento remoto requiere mode='ibm'")
+            if sampler_override is not None and sampler_is_remote is None:
+                raise ValueError(
+                    "sampler_override requires an explicit local/remote declaration"
+                )
+            if sampler_is_remote:
+                raise ValueError(
+                    "train_vqc is local-only; use fine_tune_on_hardware for remote sampling"
+                )
             if max_iterations < 10:
                 logger.warning(
                     f"max_iterations={max_iterations} es muy bajo: el VQC "
@@ -1898,8 +2221,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
 
             if self.mode == "ibm" and self.token and self.noise_aware_training:
                 try:
-                    from qiskit_ibm_runtime import QiskitRuntimeService
-                    _service = QiskitRuntimeService(channel="ibm_quantum_platform", token=self.token)
+                    _service = self._create_runtime_service()
                     _ibm_backend = _service.backend(self.backend_name)
                     logger.info(
                         f"IBM conectado para validación final: "
@@ -1934,6 +2256,9 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 sampler_backend=sampler_backend_override,
                 ibm_backend=_transpile_target,
                 remote_hardware=remote_hardware,
+                sampler_is_remote=(
+                    False if backend_sampler is not None else sampler_is_remote
+                ),
                 batch_size_local=self.training_batch_size,
                 hardware_shots=self.hardware_shots,
                 hardware_batch_size=self.hardware_batch_size,
@@ -2527,7 +2852,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
         independiente en evaluate_test_on_ibm.
         """
         try:
-            from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
+            from qiskit_ibm_runtime import SamplerV2
             from qiskit import transpile
             from src.infrastructure.qnim_ibm_qpu_pilot import (
                 DurableSampler,
@@ -2550,7 +2875,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 validation_examples=len(idx),
             )
 
-            service = QiskitRuntimeService(channel="ibm_quantum_platform", token=self.token)
+            service = self._create_runtime_service()
             backend = service.backend(self.backend_name)
             logger.info(f"Conectado a {self.backend_name}")
             coupling = getattr(backend, "coupling_map", None)
@@ -2583,6 +2908,7 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 backend=backend,
                 initial_layout=list(connected_layout),
                 optimization_level=1,
+                seed_transpiler=self.random_seed,
             )
 
             n_ansatz_params = len(ansatz_params)
@@ -2596,6 +2922,9 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
 
             scale_factors = [1, 3, 5] if use_zne else [1]
             record_metadata = dict(job_record_metadata)
+            defer_success_finalization = bool(
+                record_metadata.pop("defer_success_finalization", False)
+            )
             record_metadata.update(
                 {
                     "backend": self.backend_name,
@@ -2603,10 +2932,16 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                     "logical_qubits": n_qubits,
                 }
             )
+            sampler_kwargs = (
+                {"defer_success_finalization": True}
+                if defer_success_finalization
+                else {}
+            )
             sampler = DurableSampler(
                 SamplerV2(mode=backend),
                 job_record_store,
                 record_metadata,
+                **sampler_kwargs,
             )
             readout_feature_count = _readout_feature_count(
                 n_qubits, self.readout_mode
@@ -2614,11 +2949,17 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
 
             pubs = []
             for scale in scale_factors:
-                for xi in X_hw:
-                    bound_unitary = _bind_sample(isa_unitary, x_params, ansatz_params, xi, weights)
-                    folded = _fold_circuit_global(bound_unitary, scale)
-                    folded.measure_all()
-                    pubs.append((folded, []))
+                pubs.extend(
+                    _make_runtime_pubs(
+                        isa_unitary,
+                        x_params,
+                        ansatz_params,
+                        X_hw,
+                        weights,
+                        n_qubits,
+                        scale_factor=scale,
+                    )
+                )
 
             sampler.set_execution_context(
                 {
@@ -2652,7 +2993,12 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
             pub_idx = 0
             for s_idx in range(len(scale_factors)):
                 for i in range(n_hw):
-                    counts = batch_result[pub_idx].data.meas.get_counts()
+                    counts = _extract_runtime_counts(
+                        batch_result[pub_idx],
+                        self.shots_validation,
+                        n_qubits,
+                        pub_idx,
+                    )
                     readout_features_by_scale[s_idx, i] = _qubit_readout_features(
                         counts, n_qubits, self.readout_mode
                     )
@@ -2665,7 +3011,12 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                 for i in range(n_hw)
             ])
             preds_no_zne = np.argmax(class_probs_no_zne, axis=1)
-            metrics_no_zne = _validation_metrics(y_hw, preds_no_zne, n_classes)
+            metrics_no_zne = _validation_metrics(
+                y_hw,
+                preds_no_zne,
+                n_classes,
+                class_probabilities=class_probs_no_zne,
+            )
             acc_no_zne = float(metrics_no_zne["balanced_accuracy"])
             logger.info(
                 f"IBM hardware (escala=1, sin mitigar): preds={list(preds_no_zne)}, "
@@ -2683,7 +3034,12 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                     for i in range(n_hw)
                 ])
                 preds_zne = np.argmax(class_probs_zne, axis=1)
-                metrics_zne = _validation_metrics(y_hw, preds_zne, n_classes)
+                metrics_zne = _validation_metrics(
+                    y_hw,
+                    preds_zne,
+                    n_classes,
+                    class_probabilities=class_probs_zne,
+                )
                 acc_zne = float(metrics_zne["balanced_accuracy"])
                 logger.info(
                     f"IBM hardware (ZNE real, Richardson sobre escalas "
@@ -2694,13 +3050,17 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
             else:
                 acc_zne = acc_no_zne
                 preds_zne = preds_no_zne
+                class_probs_zne = class_probs_no_zne
                 metrics_zne = metrics_no_zne
                 logger.info(
                     "ZNE no solicitado (falta --use-zne): accuracy_real_zne "
                     "se reporta igual a accuracy_real_no_zne."
                 )
 
-            if job_record_metadata.get("experiment_id") == PILOT_EXPERIMENT_ID:
+            if (
+                job_record_metadata.get("experiment_id") == PILOT_EXPERIMENT_ID
+                or defer_success_finalization
+            ):
                 sampler.update_last_record(
                     {
                         "validation_metrics": {
@@ -2709,14 +3069,26 @@ class QiskitVQCTrainer(IQuantumMLTrainerPort):
                         },
                         "validation_y_true": y_hw.astype(int).tolist(),
                         "validation_y_pred": preds_no_zne.astype(int).tolist(),
+                        "validation_probabilities": class_probs_no_zne.tolist(),
+                        "validation_indices": idx.astype(int).tolist(),
                         "validation_y_pred_zne": preds_zne.astype(int).tolist(),
+                        "validation_probabilities_zne": class_probs_zne.tolist(),
                     }
                 )
+            if defer_success_finalization:
+                record_path = sampler.last_record_path
+                if record_path is None:
+                    raise RuntimeError(
+                        "Deferred validation finalization has no durable job record"
+                    )
+                job_record_store.finalize_success(record_path, {})
             self.last_ibm_validation = {
                 "split": split_name,
                 "y_true": y_hw.astype(int).tolist(),
                 "y_pred": preds_no_zne.astype(int).tolist(),
+                "probabilities": class_probs_no_zne.tolist(),
                 "y_pred_zne": preds_zne.astype(int).tolist(),
+                "probabilities_zne": class_probs_zne.tolist(),
                 "n_qubits": n_qubits,
                 "pca_components": n_features,
                 "backend": self.backend_name,

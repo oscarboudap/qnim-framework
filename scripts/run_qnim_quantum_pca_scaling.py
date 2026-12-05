@@ -1079,6 +1079,7 @@ def _train_configuration(
         diagnostic_callback=diagnostic_callback,
         post_refit_callback=post_refit_callback,
         sampler_override=training_sampler,
+        sampler_is_remote=False,
         input_preprocessing="identity",
         sampler_backend_override=training_backend,
     )

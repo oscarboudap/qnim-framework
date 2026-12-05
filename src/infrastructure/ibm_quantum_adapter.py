@@ -14,8 +14,18 @@ from src.domain.quantum.interfaces import IGateBasedQuantumComputer
 from src.domain.quantum.entities import VQCTopology
 
 class IBMQuantumAdapter(IGateBasedQuantumComputer):
-    def __init__(self, weights_path: str):
+    def __init__(
+        self,
+        weights_path: str,
+        *,
+        legacy_qpu_authorized: bool = False,
+        authorized_by: str = "",
+    ):
         self.use_real_hardware = os.getenv("USE_REAL_HARDWARE", "False") == "True"
+        self.legacy_qpu_authorized = legacy_qpu_authorized is True
+        self.legacy_authorized_by = (
+            authorized_by.strip() if isinstance(authorized_by, str) else ""
+        )
         self.token = get_ibm_quantum_token()
         self.backend_name = os.getenv("IBM_BACKEND_NAME", "ibm_kingston")
         
@@ -26,8 +36,20 @@ class IBMQuantumAdapter(IGateBasedQuantumComputer):
 
     def execute_circuit(self, circuit_topology: VQCTopology, features: np.ndarray) -> np.ndarray:
         if self.use_real_hardware:
+            self._require_legacy_qpu_authorization()
             return self._execute_on_real_qpu(circuit_topology, features)
         return self._execute_on_faithful_simulator(circuit_topology, features)
+
+    def _require_legacy_qpu_authorization(self) -> None:
+        if (
+            self.use_real_hardware is not True
+            or self.legacy_qpu_authorized is not True
+            or not self.legacy_authorized_by
+        ):
+            raise PermissionError(
+                "Legacy QPU submission requires USE_REAL_HARDWARE=True plus "
+                "an explicit legacy_qpu_authorized flag and authorized_by identity."
+            )
 
     def _execute_on_faithful_simulator(self, topology: VQCTopology, features: np.ndarray) -> np.ndarray:
         print(f"🔬 Ejecutando simulación local de alta fidelidad...")
@@ -47,6 +69,7 @@ class IBMQuantumAdapter(IGateBasedQuantumComputer):
         """
         Ejecución real ISA-compliant (transpilada) y compatible con Plan Open.
         """
+        self._require_legacy_qpu_authorization()
         print(f"🛰️  Conectando con IBM Quantum Platform...")
         service = QiskitRuntimeService(channel="ibm_quantum_platform", token=self.token)
         backend = service.backend(self.backend_name)

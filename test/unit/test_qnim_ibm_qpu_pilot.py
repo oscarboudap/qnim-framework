@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,21 @@ from src.infrastructure.qnim_ibm_qpu_pilot import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _finalize_test_job(store, record_path, job_id):
+    result_bytes = b"[]"
+    result_file = store.save_result(record_path, result_bytes)
+    store.update(record_path, {"status": "submitted", "job_id": job_id})
+    store.update(
+        record_path,
+        {
+            "status": "evaluation_incomplete",
+            "result_file": result_file,
+            "result_sha256": hashlib.sha256(result_bytes).hexdigest(),
+        },
+    )
+    store.finalize_success(record_path, {})
 
 
 class TestSplitSentinel:
@@ -263,7 +279,10 @@ def test_durable_sampler_persists_intent_and_job_before_result(tmp_path):
 
     class FakeSampler:
         def run(self, pubs, shots):
-            records = list(record_dir.glob("*.json"))
+            records = [
+                path for path in record_dir.glob("*.json")
+                if path.name != "ledger_manifest.json"
+            ]
             assert len(records) == 1
             assert json.loads(records[0].read_text())["status"] == "submission_intent"
             assert shots == 8
@@ -285,7 +304,11 @@ def test_durable_sampler_persists_intent_and_job_before_result(tmp_path):
     job = sampler.run([object()], shots=8)
     assert job.job_id() == "job-123"
     assert job.result() == ["counts"]
-    record = json.loads(next(record_dir.glob("*.json")).read_text())
+    record_path = next(
+        path for path in record_dir.glob("*.json")
+        if path.name != "ledger_manifest.json"
+    )
+    record = json.loads(record_path.read_text())
     assert record["status"] == "completed"
     assert record["job_id"] == "job-123"
     assert record["result_sha256"]
@@ -327,7 +350,13 @@ def test_pilot_record_blocks_retry_until_evaluation_is_persisted(monkeypatch, tm
     monkeypatch.setattr(
         pilot_module, "validate_pilot_job_context", lambda *args, **kwargs: None
     )
-    store = DurableJobRecordStore(tmp_path, max_jobs=2, max_shots=4096)
+    store = DurableJobRecordStore(
+        tmp_path,
+        max_jobs=2,
+        max_shots=4096,
+        initial_history_status="verified",
+        history_provenance={"source": "isolated unit-test fixture"},
+    )
     metadata = {
         "run_id": "pilot-run",
         "experiment_id": PILOT_EXPERIMENT_ID,
@@ -380,7 +409,10 @@ def test_pilot_record_blocks_retry_until_evaluation_is_persisted(monkeypatch, tm
     )
     job = sampler.run([object()] * 4, shots=128)
     job.result()
-    record_path = next(tmp_path.glob("*.json"))
+    record_path = next(
+        path for path in tmp_path.glob("*.json")
+        if path.name != "ledger_manifest.json"
+    )
     assert json.loads(record_path.read_text())["status"] == "evaluation_incomplete"
     with pytest.raises(PilotPreflightError, match="unresolved"):
         store.create_intent(
@@ -400,6 +432,8 @@ def test_job_record_store_enforces_cumulative_job_and_shot_budgets(tmp_path):
         tmp_path,
         max_jobs=1,
         max_shots=8,
+        initial_history_status="verified",
+        history_provenance={"source": "isolated unit-test fixture"},
     )
     metadata = {
         "run_id": "pilot-run",
@@ -421,7 +455,7 @@ def test_job_record_store_enforces_cumulative_job_and_shot_budgets(tmp_path):
     record = store.create_intent(
         "first-job", metadata, pubs=1, shots_per_pub=8, circuit_sha256="circuit"
     )
-    store.update(record, {"status": "completed"})
+    _finalize_test_job(store, record, "first-job-id")
     with pytest.raises(PilotBudgetError, match="job budget"):
         store.create_intent(
             "second-job", metadata, pubs=1, shots_per_pub=1, circuit_sha256="circuit"
@@ -430,11 +464,13 @@ def test_job_record_store_enforces_cumulative_job_and_shot_budgets(tmp_path):
         tmp_path / "shot-limit",
         max_jobs=2,
         max_shots=8,
+        initial_history_status="verified",
+        history_provenance={"source": "isolated unit-test fixture"},
     )
     first = shot_limited_store.create_intent(
         "first-job", metadata, pubs=1, shots_per_pub=8, circuit_sha256="circuit"
     )
-    shot_limited_store.update(first, {"status": "completed"})
+    _finalize_test_job(shot_limited_store, first, "first-shot-job-id")
     with pytest.raises(PilotBudgetError, match="shot budget"):
         shot_limited_store.create_intent(
             "second-job", metadata, pubs=1, shots_per_pub=1, circuit_sha256="circuit"
@@ -458,7 +494,13 @@ def test_pilot_ledger_rejects_indirect_step_and_validation_budget_overruns(tmp_p
         "calibration_metadata": {},
     }
 
-    step_store = DurableJobRecordStore(tmp_path / "steps", max_jobs=16, max_shots=60000)
+    step_store = DurableJobRecordStore(
+        tmp_path / "steps",
+        max_jobs=16,
+        max_shots=60000,
+        initial_history_status="verified",
+        history_provenance={"source": "isolated unit-test fixture"},
+    )
     with pytest.raises(PilotBudgetError, match="step"):
         step_store.create_intent(
             "step-six",
@@ -476,7 +518,11 @@ def test_pilot_ledger_rejects_indirect_step_and_validation_budget_overruns(tmp_p
         )
 
     validation_store = DurableJobRecordStore(
-        tmp_path / "validation", max_jobs=16, max_shots=60000
+        tmp_path / "validation",
+        max_jobs=16,
+        max_shots=60000,
+        initial_history_status="verified",
+        history_provenance={"source": "isolated unit-test fixture"},
     )
     with pytest.raises(PilotBudgetError, match="validation example"):
         validation_store.create_intent(

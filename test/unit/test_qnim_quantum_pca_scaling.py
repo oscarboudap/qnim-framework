@@ -465,6 +465,7 @@ def test_injected_aer_backend_compiles_and_evaluates_a_vqc_loss():
         n_features=16,
         shots=16,
         backend_sampler=SamplerV2.from_backend(backend),
+        sampler_is_remote=False,
         batch_size_local=1,
         feature_map_reps=2,
         ansatz_reps=2,
@@ -490,7 +491,10 @@ def test_reference_and_all_loss_evaluation_paths_use_protocol_shots(monkeypatch)
             return [
                 SimpleNamespace(
                     data=SimpleNamespace(
+                        keys=lambda: ("meas",),
                         meas=SimpleNamespace(
+                            num_bits=2,
+                            num_shots=512,
                             get_counts=lambda: {"00": 512}
                         )
                     )
@@ -525,6 +529,7 @@ def test_reference_and_all_loss_evaluation_paths_use_protocol_shots(monkeypatch)
         shots=512,
         reference_shots=512,
         backend_sampler=sampler,
+        sampler_is_remote=False,
         batch_size_local=2,
         readout_hidden_size=2,
         readout_mode="marginals_zz_neighbors",
